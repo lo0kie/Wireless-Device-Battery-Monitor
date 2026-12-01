@@ -787,7 +787,10 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
         textH = std::max(textH, out[s.label].m.h);
     }
     bool vertical = barH > barW;  // per bar: a secondary taskbar can be docked differently from the main one
-    bool stacked = !vertical && g_stacked && !slots.empty() && barH >= iconH + rowGap + textH + barRoom + Px(6);
+    // Keep the stacked layout alive after the font/gap settings were enlarged in the window: the
+    // brand level bar is optional there, so it must not be the reason the mode silently turns off.
+    bool stacked = !vertical && g_stacked && !slots.empty() &&
+                   barH >= iconH + std::min(rowGap, Px(4)) + textH + Px(2);
     if (vertical) {
         // One block per device, centred in the bar's width: icon, then the percentage (and bolt) under it.
         // Spaced like the notification area's own icons, so the column reads as part of it.
@@ -831,7 +834,9 @@ std::vector<Piece> Layout(int barW, int barH, int& width, int& height) {
     }
     if (stacked) {
         // Icon on top (bolt to its right), percentage centred under it; the pair centred in the bar's height.
-        int top = (barH - (iconH + rowGap + textH + barRoom)) / 2;
+        // The optional brand level bar gets whatever vertical room is left, never a negative offset.
+        const int room = std::min(barRoom, std::max(0, barH - iconH - rowGap - textH));
+        int top = std::max(0, (barH - (iconH + rowGap + textH + room)) / 2);
         int x = Px(8);
         for (size_t si = 0; si < slots.size(); si++) {
             const Slot& s = slots[si];
@@ -1476,6 +1481,7 @@ void SetShowPercentSign(bool on) {
 
 void SetStacked(bool on) {
     g_stacked = on;
+    g_lastW = -1;  // discard the cached width from the previous (non-stacked) layout
     PaintAll();
     if (g_wnd) Reposition();
 }

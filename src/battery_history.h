@@ -13,4 +13,6 @@ const std::set<std::wstring>& KeysAtStartup();
 void Observe(const std::wstring& key, int percent, bool charging);
 // Non-modal native Win32 history viewer; device identity remains the original key.
 void Show(HWND owner, const std::wstring& key, const std::wstring& displayName);
+// Sampled readings as [[unixTime, percent, charging], ...] for the in-window history dialog.
+std::wstring JsonFor(const std::wstring& key, int days);
 } // namespace battery_history

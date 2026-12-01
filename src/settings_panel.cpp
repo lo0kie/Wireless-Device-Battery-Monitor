@@ -13,6 +13,8 @@
 #include "settings_panel.h"
 
 #include <windows.h>
+
+#include <algorithm>
 #include <dwmapi.h>
 #include <objbase.h>
 
@@ -21,10 +23,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "WebView2.h"
+#include "alert_rules.h"
 #include "i18n.h"
 
 namespace {
@@ -34,7 +38,7 @@ constexpr wchar_t kClassName[] = L"BatteryHubSettings";
 // Only one settings window at a time: a second tray-menu command raises the open one instead of
 // stacking another modal loop on top of it.
 HWND g_openPanel = nullptr;
-constexpr int kDesignW = 820, kDesignH = 560;
+constexpr int kDesignW = 1000, kDesignH = 700;
 constexpr UINT_PTR kLoadingTimer = 1;   // dot animation while the page loads
 constexpr UINT_PTR kWatchdogTimer = 2;  // never sit on "Loading..." for longer than this
 
@@ -234,15 +238,6 @@ std::wstring FmtNum(float v) {
     return out;
 }
 
-std::wstring ItemList(const std::vector<int>& values, const std::function<std::wstring(int)>& label) {
-    std::wstring out = L"[";
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i) out += L",";
-        out += L"{\"v\":" + std::to_wstring(values[i]) + L",\"l\":\"" + JsonEscape(label(values[i])) + L"\"}";
-    }
-    return out + L"]";
-}
-
 std::wstring PollLabel(int s) {
     if (s < 60) return TF(L"{seconds} s", { { L"seconds", std::to_wstring(s) } });
     return TF(L"{minutes} min", { { L"minutes", std::to_wstring(s / 60) } });
@@ -277,37 +272,142 @@ const std::vector<std::wstring>& InstalledFonts() {
     return cached;
 }
 
-// Every phrase the page shows has its English text here once; T() translates it.
-const wchar_t* const kPhrases[] = {
-    L"Settings", L"Close", L"General", L"Display style", L"Position", L"Devices",
-    L"Battery alerts and settings", L"Record battery history", L"Notify when charged to", L"Off",
-    L"Check battery every", L"Taskbar widget", L"Show on the taskbar", L"Move to tray when no devices",
-    L"Icons above percentages", L"Background behind taskbar text", L"Appearance", L"Ring style",
-    L"Show percent sign", L"Brand colors", L"Mark connection type", L"Separator between devices",
-    L"Show tooltip", L"Text style", L"Font", L"Font family", L"Text size", L"Font weight", L"Layout",
-    L"Icon size", L"Icon gap", L"Item gap", L"Divider gap", L"Letter spacing", L"Default",
-    L"Position on the taskbar", L"At the left end of the taskbar",
-    L"Just before the taskbar apps", L"Custom offset", L"Make room for other taskbar widgets",
-    L"Position on a vertical taskbar", L"Vertical placement", L"Show the widget on", L"Monitor",
-    L"Automatic", L"Top of the taskbar", L"Above the notification area",
-    L"Bottom of the taskbar", L"All monitors",
-    L"Main monitor only", L"Custom monitor", L"Inactive devices",
-    L"Hide last known / asleep devices",
-    L"Show sleeping / disconnected devices", L"Dim sleeping / disconnected devices",
-};
+// The page owns its copywriting (locales/zh-CN.json); only runtime data and translated select
+// labels cross the boundary here. That keeps the JSON payload small and makes the i18n source of
+// truth unambiguous: JSON for the window, lang/*.txt for the native menu and tooltips.
+std::wstring SelectListJson(const std::vector<SelectItem>& items) {
+    std::wstring out = L"[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += L",";
+        out += L"{\"value\":\"" + JsonEscape(items[i].value) + L"\",\"label\":\"" +
+               JsonEscape(items[i].label) + L"\"}";
+    }
+    return out + L"]";
+}
+
+std::wstring SelectIntListJson(const std::vector<int>& values, const std::function<std::wstring(int)>& label) {
+    std::wstring out = L"[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i) out += L",";
+        out += L"{\"value\":\"" + std::to_wstring(values[i]) + L"\",\"label\":\"" +
+               JsonEscape(label(values[i])) + L"\"}";
+    }
+    return out + L"]";
+}
+
+std::wstring DeviceKindJson(int kind) {
+    static const wchar_t* names[] = { L"mouse", L"headset", L"keyboard", L"gamepad", L"other" };
+    const size_t index = kind >= 0 && kind < 5 ? static_cast<size_t>(kind) : 4;
+    return std::wstring(L"\"") + names[index] + L"\"";
+}
+
+std::wstring DeviceListJson(const std::vector<DeviceView>& devices) {
+    std::wstring out = L"[";
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const DeviceView& d = devices[i];
+        if (i) out += L",";
+        out += L"{\"key\":\"" + JsonEscape(d.key) + L"\",\"name\":\"" + JsonEscape(d.name) +
+               L"\",\"displayName\":\"" + JsonEscape(d.displayName) + L"\",\"via\":\"" + JsonEscape(d.via) +
+               L"\",\"percent\":" + std::to_wstring(d.percent) + L",\"kind\":" + DeviceKindJson(d.kind) +
+               L",\"alert\":" + std::to_wstring(d.alert) + L",\"charging\":" +
+               (d.charging ? L"true" : L"false") + L",\"connected\":" +
+               (d.connected ? L"true" : L"false") + L",\"asleep\":" + (d.asleep ? L"true" : L"false") +
+               L",\"hidden\":" + (d.hidden ? L"true" : L"false") + L",\"canLeft\":" +
+               (d.canLeft ? L"true" : L"false") + L",\"canRight\":" + (d.canRight ? L"true" : L"false") + L"}";
+    }
+    return out + L"]";
+}
+
+// Minimal flat-object JSON reader for host-bound messages from the page. Values are strings,
+// numbers or booleans; nesting is not needed by the protocol and the standard library has no JSON.
+std::wstring JsonStringToken(const std::wstring& text, size_t& at) {
+    std::wstring out;
+    if (at >= text.size() || text[at] != L'"') return out;
+    ++at;
+    while (at < text.size()) {
+        const wchar_t c = text[at++];
+        if (c == L'"') break;
+        if (c != L'\\') {
+            out += c;
+            continue;
+        }
+        if (at >= text.size()) break;
+        const wchar_t esc = text[at++];
+        switch (esc) {
+            case L'"': out += L'"'; break;
+            case L'\\': out += L'\\'; break;
+            case L'/': out += L'/'; break;
+            case L'n': out += L'\n'; break;
+            case L'r': out += L'\r'; break;
+            case L't': out += L'\t'; break;
+            case L'b': out += L'\b'; break;
+            case L'f': out += L'\f'; break;
+            case L'u': {
+                if (at + 4 > text.size()) break;
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const wchar_t h = text[at++];
+                    code <<= 4;
+                    code += (h >= L'0' && h <= L'9') ? (unsigned)(h - L'0')
+                            : (h >= L'a' && h <= L'f') ? (unsigned)(h - L'a' + 10)
+                            : (h >= L'A' && h <= L'F') ? (unsigned)(h - L'A' + 10) : 0;
+                }
+                out += static_cast<wchar_t>(code);
+                break;
+            }
+            default: out += esc; break;
+        }
+    }
+    return out;
+}
+
+std::map<std::wstring, std::wstring> ParseFlatJson(const std::wstring& text) {
+    std::map<std::wstring, std::wstring> out;
+    size_t at = 0;
+    auto skip = [&] {
+        while (at < text.size() && (text[at] == L' ' || text[at] == L'\t' || text[at] == L'\n' ||
+                                    text[at] == L'\r')) ++at;
+    };
+    skip();
+    if (at >= text.size() || text[at++] != L'{') return out;
+    for (;;) {
+        skip();
+        if (at >= text.size() || text[at] == L'}') break;
+        const std::wstring key = JsonStringToken(text, at);
+        skip();
+        if (at >= text.size() || text[at++] != L':') break;
+        skip();
+        if (at < text.size() && text[at] == L'"') {
+            out[key] = JsonStringToken(text, at);
+        } else {
+            const size_t start = at;
+            while (at < text.size() && text[at] != L',' && text[at] != L'}') ++at;
+            std::wstring value = text.substr(start, at - start);
+            value.erase(std::remove_if(value.begin(), value.end(),
+                                       [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'\n' || c == L'\r'; }),
+                        value.end());
+            out[key] = value;
+        }
+        skip();
+        if (at < text.size() && text[at] == L',') ++at;
+    }
+    return out;
+}
+
+// The saved theme mode wins over the Windows setting; "system" still follows Windows.
+bool EffectiveLight(const ThemeView& theme) {
+    if (theme.mode == 0) return true;
+    if (theme.mode == 1) return false;
+    return AppsLightTheme();
+}
 
 std::wstring BuildBootJson(const SettingsData& d) {
-    const bool light = AppsLightTheme();
-    std::wstring j = L"{\"light\":";
-    j += light ? L"true" : L"false";
-    j += L",\"t\":{";
-    bool first = true;
-    for (const wchar_t* p : kPhrases) {
-        if (!first) j += L",";
-        first = false;
-        j += L"\"" + JsonEscape(p) + L"\":\"" + JsonEscape(T(p)) + L"\"";
-    }
-    j += L"},\"v\":{";
+    std::wstring j = L"{\"schema\":2,\"light\":";
+    j += EffectiveLight(d.theme) ? L"true" : L"false";
+    j += L",\"rtl\":";
+    j += d.app.rtl ? L"true" : L"false";
+    j += L",\"locale\":\"" + JsonEscape(d.app.locale) + L"\",\"settings\":{";
+
     auto b = [&](const wchar_t* k, bool val) {
         j += std::wstring(L"\"") + k + L"\":" + (val ? L"true" : L"false") + L",";
     };
@@ -326,7 +426,9 @@ std::wstring BuildBootJson(const SettingsData& d) {
     b(L"makeRoom", d.makeRoom);
     b(L"hideLastKnown", d.hideLastKnown);
     b(L"showInactive", d.showInactive);
-    j += L"\"dimInactive\":" + std::wstring(d.dimInactive ? L"true" : L"false") + L",";
+    b(L"dimInactive", d.dimInactive);
+    b(L"autostart", d.app.autostart);
+    b(L"autoUpdate", d.app.autoUpdate);
     j += L"\"chargeLimit\":" + std::to_wstring(d.chargeLimit) + L",";
     j += L"\"pollSeconds\":" + std::to_wstring(d.pollSeconds) + L",";
     j += L"\"taskbarOffset\":" + std::to_wstring(d.taskbarOffset) + L",";
@@ -339,35 +441,48 @@ std::wstring BuildBootJson(const SettingsData& d) {
     j += L"\"tsIconGap\":" + FmtNum(d.textStyle.iconGap) + L",";
     j += L"\"tsItemGap\":" + FmtNum(d.textStyle.itemGap) + L",";
     j += L"\"tsDividerGap\":" + FmtNum(d.textStyle.dividerGap) + L",";
-    j += L"\"tsLetterSpacing\":" + FmtNum(d.textStyle.letterSpacing);
-    j += L"},\"chargeLimitItems\":";
+    j += L"\"tsLetterSpacing\":" + FmtNum(d.textStyle.letterSpacing) + L",";
+    j += L"\"language\":\"" + JsonEscape(d.app.locale.empty() ? L"auto" : d.app.locale) + L"\",\"lowThreshold\":15";
+
+    j += L"},\"theme\":{\"accent\":\"" + JsonEscape(d.theme.accent) + L"\",\"spacing\":" +
+         FmtNum(static_cast<float>(d.theme.spacing) / 100.0f) + L",\"fontSize\":" +
+         std::to_wstring(d.theme.fontSize) + L",\"zoom\":" + std::to_wstring(d.theme.zoom) +
+         L",\"mode\":\"";
+    j += d.theme.mode == 0 ? L"light" : (d.theme.mode == 1 ? L"dark" : L"system");
+    j += L"\"},\"devices\":" + DeviceListJson(d.devices);
+
+    j += L",\"lists\":{";
     std::vector<int> limits{0};
-    for (int l : d.chargeLimits) limits.push_back(l);
-    j += ItemList(limits, [](int v) { return v == 0 ? std::wstring(T(L"Off")) : std::to_wstring(v) + L"%"; });
-    j += L",\"pollItems\":";
-    j += ItemList(d.pollSecondsList, PollLabel);
-    j += L",\"offsetItems\":";
-    j += ItemList(d.offsetList, [](int v) { return std::to_wstring(v) + L" px"; });
-    j += L",\"verticalItems\":";
-    j += ItemList({0, 1, 2, 3}, [](int v) {
-        static const wchar_t* const kLabels[] = {
-            L"Automatic", L"Top of the taskbar", L"Above the notification area",
-            L"Bottom of the taskbar",
-        };
-        return std::wstring(T(kLabels[v < 0 || v > 3 ? 0 : v]));
-    });
-    j += L",\"monitorItems\":";
-    j += ItemList({0, 1, 2}, [](int v) {
-        static const wchar_t* const kLabels[] = { L"All monitors", L"Main monitor only", L"Custom monitor" };
-        return std::wstring(T(kLabels[v < 0 || v > 2 ? 0 : v]));
-    });
-    j += L",\"fontItems\":[{\"v\":\"\",\"l\":\"" + JsonEscape(T(L"Default")) + L"\"}";
-    for (const auto& f : InstalledFonts())
-        j += L",{\"v\":\"" + JsonEscape(f) + L"\",\"l\":\"" + JsonEscape(f) + L"\"}";
-    j += L"]";
-    j += L",\"weightItems\":";
-    j += ItemList({100, 200, 300, 400, 500, 600, 700, 800, 900}, [](int w) { return std::to_wstring(w); });
-    return j + L"}";
+    for (int limit : d.chargeLimits) limits.push_back(limit);
+    j += L"\"chargeLimits\":" +
+         SelectIntListJson(limits, [](int v) { return v == 0 ? std::wstring(T(L"Off")) : std::to_wstring(v) + L"%"; });
+    j += L",\"pollIntervals\":" + SelectIntListJson(d.pollSecondsList, PollLabel);
+    j += L",\"offsets\":" + SelectIntListJson(d.offsetList, [](int v) { return std::to_wstring(v) + L" px"; });
+    std::vector<SelectItem> vertical;
+    static const wchar_t* const kVerticalLabels[] = {
+        L"Automatic", L"Top of the taskbar", L"Above the notification area", L"Bottom of the taskbar",
+    };
+    for (int i = 0; i < 4; ++i) vertical.push_back({ std::to_wstring(i), T(kVerticalLabels[i]) });
+    j += L",\"verticalPlaces\":" + SelectListJson(vertical);
+    std::vector<SelectItem> monitors{ { L"0", T(L"All monitors") }, { L"1", T(L"Main monitor only") } };
+    for (const auto& monitor : d.monitors) monitors.push_back(monitor);
+    j += L",\"monitors\":" + SelectListJson(monitors);
+    // The "auto" entry is owned by the web layer; native only supplies concrete locales.
+    j += L",\"languages\":" + SelectListJson(d.languages);
+    std::vector<SelectItem> alerts;
+    for (int level : alerts::kThresholds) alerts.push_back({ std::to_wstring(level), std::to_wstring(level) + L"%" });
+    j += L",\"alerts\":" + SelectListJson(alerts);
+    std::vector<SelectItem> fonts{ { L"", T(L"Default") } };
+    for (const auto& font : InstalledFonts()) fonts.push_back({ font, font });
+    j += L",\"fonts\":" + SelectListJson(fonts);
+    std::vector<SelectItem> weights;
+    for (int weight : { 100, 200, 300, 400, 500, 600, 700, 800, 900 })
+        weights.push_back({ std::to_wstring(weight), std::to_wstring(weight) });
+    j += L",\"weights\":" + SelectListJson(weights);
+    j += L"},\"app\":{\"version\":\"" + JsonEscape(d.app.version) + L"\",\"updateLabel\":\"" +
+         JsonEscape(d.app.updateLabel) + L"\",\"updateBusy\":" +
+         (d.app.updateBusy ? L"true" : L"false") + L"}}";
+    return j;
 }
 
 struct Context {
@@ -376,6 +491,7 @@ struct Context {
     std::wstring bootJson;
     std::wstring html;
     bool light = false;
+    int themeMode = 2;  // 0 light, 1 dark, 2 follow system
     bool closed = false;
     bool webviewReady = false;
     bool loading = true;   // native "Loading..." until the page has painted
@@ -424,7 +540,7 @@ void ApplyTextChange(Context* ctx, const std::wstring& k, const std::wstring& va
 // Applies the page reported change to the callback set.
 void ApplyChange(Context* ctx, const wchar_t* key, const std::wstring& value) {
     if (!ctx || !ctx->cb) return;
-    const bool on = value == L"1";
+    const bool on = value == L"1" || value == L"true";
     const int n = _wtoi(value.c_str());
     const SettingsCallbacks& cb = *ctx->cb;
     const std::wstring k = key;
@@ -453,6 +569,121 @@ void ApplyChange(Context* ctx, const wchar_t* key, const std::wstring& value) {
     else if (k == L"hideLastKnown" && cb.hideLastKnown) cb.hideLastKnown(on);
     else if (k == L"showInactive" && cb.showInactive) cb.showInactive(on);
     else if (k == L"dimInactive" && cb.dimInactive) cb.dimInactive(on);
+    else if (k == L"language" && cb.language) cb.language(value);
+    else if (k == L"autostart" && cb.autostart) cb.autostart(on);
+    else if (k == L"autoUpdate" && cb.autoUpdate) cb.autoUpdate(on);
+    else if (k == L"themeAccent" && cb.themeAccent) cb.themeAccent(value);
+    else if (k == L"themeSpacing" && cb.themeSpacing) cb.themeSpacing(n);
+    else if (k == L"themeFontSize" && cb.themeFontSize) cb.themeFontSize(n);
+    else if (k == L"themeZoom" && cb.themeZoom) cb.themeZoom(n);
+    else if (k == L"themeMode" && cb.themeMode) {
+        cb.themeMode(n);
+        if (ctx) {
+            ctx->themeMode = n;
+            ctx->light = n == 0 ? true : (n == 1 ? false : AppsLightTheme());
+        }
+    }
+}
+
+void ApplyWindowFrame(HWND hwnd, bool light);
+void SavePanelRect(HWND hwnd);
+void PushSettingsPanelSystemLight(HWND hwnd, bool light);
+
+// WS_THICKFRAME is not used: its standard frame is what shows up white in dark mode. The web
+// layer exposes edge strips instead, and we size the popup ourselves with mouse capture.
+namespace {
+constexpr int kEdgeLeft = 1, kEdgeRight = 2, kEdgeTop = 4, kEdgeBottom = 8;
+struct ResizeDrag {
+    bool active = false;
+    int edges = 0;
+    POINT start{};
+    RECT rect{};
+    RECT applied{};
+    bool hasApplied = false;
+    ULONGLONG lastTick = 0;
+} g_resize;
+
+int ResizeEdges(const std::wstring& edge) {
+    if (edge == L"left") return kEdgeLeft;
+    if (edge == L"right") return kEdgeRight;
+    if (edge == L"top") return kEdgeTop;
+    if (edge == L"bottom") return kEdgeBottom;
+    if (edge == L"top-left") return kEdgeTop | kEdgeLeft;
+    if (edge == L"top-right") return kEdgeTop | kEdgeRight;
+    if (edge == L"bottom-left") return kEdgeBottom | kEdgeLeft;
+    if (edge == L"bottom-right") return kEdgeBottom | kEdgeRight;
+    return 0;
+}
+
+void BeginResize(HWND hwnd, const std::wstring& edge) {
+    const int edges = ResizeEdges(edge);
+    if (!edges || !GetWindowRect(hwnd, &g_resize.rect)) return;
+    GetCursorPos(&g_resize.start);
+    g_resize.edges = edges;
+    g_resize.active = true;
+    g_resize.hasApplied = false;
+    g_resize.lastTick = 0;
+    SetCapture(hwnd);
+}
+
+void UpdateResize(HWND hwnd, bool force = false) {
+    if (!g_resize.active) return;
+    const ULONGLONG tick = GetTickCount64();
+    if (!force && tick - g_resize.lastTick < 30) return;  // ~33 fps, WebView resize is expensive
+    POINT now{};
+    GetCursorPos(&now);
+    int dx = now.x - g_resize.start.x;
+    int dy = now.y - g_resize.start.y;
+    RECT r = g_resize.rect;
+    if (g_resize.edges & kEdgeLeft) r.left += dx;
+    if (g_resize.edges & kEdgeRight) r.right += dx;
+    if (g_resize.edges & kEdgeTop) r.top += dy;
+    if (g_resize.edges & kEdgeBottom) r.bottom += dy;
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const int scale = dpi ? static_cast<int>(dpi) : 96;
+    const int minW = MulDiv(560, scale, 96), minH = MulDiv(420, scale, 96);
+    if (r.right - r.left < minW) {
+        if (g_resize.edges & kEdgeLeft) r.left = r.right - minW;
+        else r.right = r.left + minW;
+    }
+    if (r.bottom - r.top < minH) {
+        if (g_resize.edges & kEdgeTop) r.top = r.bottom - minH;
+        else r.bottom = r.top + minH;
+    }
+    if (g_resize.hasApplied && EqualRect(&g_resize.applied, &r)) return;
+    g_resize.applied = r;
+    g_resize.hasApplied = true;
+    g_resize.lastTick = tick;
+    SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void EndResize(HWND hwnd) {
+    if (!g_resize.active) return;
+    UpdateResize(hwnd, true);  // never drop the last movement to the throttle
+    g_resize.active = false;
+    g_resize.edges = 0;
+    ReleaseCapture();
+}
+}  // namespace
+
+void RunCommand(HWND hwnd, Context* ctx, const std::wstring& name) {
+    if (name == L"close") {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    } else if (name == L"drag") {
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    } else if (name.rfind(L"resize-", 0) == 0) {
+        BeginResize(hwnd, name.substr(7));
+    } else if (!ctx || !ctx->cb) {
+        return;
+    } else {
+        const SettingsCallbacks& cb = *ctx->cb;
+        if (name == L"refresh" && cb.refresh) cb.refresh();
+        else if (name == L"update" && cb.update) cb.update();
+        else if (name == L"addLanguage" && cb.addLanguage) cb.addLanguage();
+        else if (name == L"openHome" && cb.openHome) cb.openHome();
+    }
 }
 
 void OnPageMessage(HWND hwnd, ICoreWebView2WebMessageReceivedEventArgs* args) {
@@ -462,6 +693,31 @@ void OnPageMessage(HWND hwnd, ICoreWebView2WebMessageReceivedEventArgs* args) {
     CoTaskMemFree(raw);
 
     Context* ctx = Ctx(hwnd);
+    if (!msg.empty() && msg.front() == L'{') {
+        const auto fields = ParseFlatJson(msg);
+        auto field = [&](const wchar_t* name) -> std::wstring {
+            const auto it = fields.find(name);
+            return it == fields.end() ? std::wstring() : it->second;
+        };
+        const std::wstring type = field(L"type");
+        if (type == L"set") {
+            const std::wstring key = field(L"key");
+            const std::wstring value = field(L"value");
+            ApplyChange(ctx, key.c_str(), value);
+            if (key == L"themeMode" && ctx) ApplyWindowFrame(hwnd, ctx->light);
+        } else if (type == L"command") {
+            RunCommand(hwnd, ctx, field(L"name"));
+        } else if (type == L"device" && ctx && ctx->cb && ctx->cb->deviceAction) {
+            ctx->cb->deviceAction(field(L"key"), field(L"action"), _wtoi(field(L"value").c_str()));
+        } else if (type == L"rename" && ctx && ctx->cb && ctx->cb->renameDevice) {
+            ctx->cb->renameDevice(field(L"key"), field(L"name"));
+        } else if (type == L"history" && ctx && ctx->cb && ctx->cb->history) {
+            ctx->cb->history(field(L"key"), _wtoi(field(L"days").c_str()));
+        }
+        return;
+    }
+
+    // Legacy string protocol kept for older embedded pages.
     if (msg == L"cmd:close") {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     } else if (msg == L"cmd:drag") {
@@ -527,13 +783,12 @@ void CreateController(HWND hwnd, ICoreWebView2Environment* env) {
                 &ctx->messageToken);
             ctx->webview->add_NavigationCompleted(
                 new NavHandler([hwnd](ICoreWebView2NavigationCompletedEventArgs*) {
-                    Context* c2 = Ctx(hwnd);
-                    if (!c2) return;
-                    c2->loading = false;
+                    Context* context = Ctx(hwnd);
+                    if (!context) return;
+                    context->loading = false;
                     KillTimer(hwnd, kLoadingTimer);
-            KillTimer(hwnd, kWatchdogTimer);
                     KillTimer(hwnd, kWatchdogTimer);
-                    if (c2->controller) c2->controller->put_IsVisible(TRUE);
+                    if (context->controller) context->controller->put_IsVisible(TRUE);
                     InvalidateRect(hwnd, nullptr, TRUE);
                 }),
                 nullptr);
@@ -643,9 +898,46 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_NCHITTEST:
             return HTCLIENT;
+        case WM_MOUSEMOVE:
+            if (g_resize.active) {
+                UpdateResize(hwnd);
+                return 0;
+            }
+            break;
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+            if (g_resize.active) {
+                EndResize(hwnd);
+                return 0;
+            }
+            break;
+        case WM_SETTINGCHANGE:
+            if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
+                Context* ctx = Ctx(hwnd);
+                if (ctx && ctx->themeMode == 2) {
+                    const bool light = AppsLightTheme();
+                    if (light != ctx->light) {
+                        ctx->light = light;
+                        ApplyWindowFrame(hwnd, light);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        PushSettingsPanelSystemLight(hwnd, light);
+                    }
+                }
+            }
+            break;
         case WM_SIZE:
             ResizeWebView(hwnd, Ctx(hwnd));
             return 0;
+        case WM_GETMINMAXINFO: {
+            // The layout has three breakpoints; below this width the navigation rail collapses to
+            // icons, and a smaller window would leave no room for the content cards.
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            const UINT dpi = GetDpiForWindow(hwnd);
+            const int scale = dpi ? static_cast<int>(dpi) : 96;
+            mmi->ptMinTrackSize.x = MulDiv(560, scale, 96);
+            mmi->ptMinTrackSize.y = MulDiv(420, scale, 96);
+            return 0;
+        }
         case WM_DPICHANGED: {
             auto* rc = reinterpret_cast<RECT*>(lp);
             SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
@@ -710,6 +1002,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            SavePanelRect(hwnd);
             KillTimer(hwnd, kLoadingTimer);
             // Wake the modal loop below. PostQuitMessage would put a WM_QUIT on the thread queue that
             // this loop never reads (it stops on ctx.closed first), and the app's own message loop
@@ -733,9 +1026,59 @@ void ApplyWindowFrame(HWND hwnd, bool light) {
         const int round = 2;  // DWMWCP_ROUND
         set(hwnd, 33, &round, sizeof(round));
         const COLORREF border = light ? RGB(0xe2, 0xe2, 0xe2) : RGB(0x3d, 0x3d, 0x3d);
-        set(hwnd, 34, &border, sizeof(border));
+        // DWMWA_BORDER_COLOR only exists on newer Windows. Where it is unsupported the standard
+        // thick-frame border shows up white in dark mode, so hide the frame instead.
+        if (FAILED(set(hwnd, 34, &border, sizeof(border)))) {
+            using ExtendFn = HRESULT(WINAPI*)(HWND, const MARGINS*);
+            auto extend = reinterpret_cast<ExtendFn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
+            if (extend) {
+                MARGINS hide{-1, -1, -1, -1};
+                extend(hwnd, &hide);
+            }
+        }
     }
     FreeLibrary(dwm);
+}
+
+void PushSettingsPanelSystemLight(HWND hwnd, bool light) {
+    Context* ctx = Ctx(hwnd);
+    if (!ctx || !ctx->webview) return;
+    ctx->webview->PostWebMessageAsString(light ? L"{\"type\":\"systemLight\",\"light\":true}"
+                                               : L"{\"type\":\"systemLight\",\"light\":false}");
+}
+
+constexpr wchar_t kPanelRectKey[] = L"Software\\WirelessBattery";
+
+void SavePanelRect(HWND hwnd) {
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return;
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const int scale = dpi ? static_cast<int>(dpi) : 96;
+    const DWORD values[4] = {
+        static_cast<DWORD>(MulDiv(r.left, 96, scale)), static_cast<DWORD>(MulDiv(r.top, 96, scale)),
+        static_cast<DWORD>(MulDiv(r.right - r.left, 96, scale)),
+        static_cast<DWORD>(MulDiv(r.bottom - r.top, 96, scale)),
+    };
+    const wchar_t* names[4] = { L"PanelX", L"PanelY", L"PanelW", L"PanelH" };
+    for (int i = 0; i < 4; ++i)
+        RegSetKeyValueW(HKEY_CURRENT_USER, kPanelRectKey, names[i], REG_DWORD, &values[i], sizeof(values[i]));
+}
+
+bool LoadPanelRect(int& x, int& y, int& w, int& h) {
+    DWORD values[4]{};
+    const wchar_t* names[4] = { L"PanelX", L"PanelY", L"PanelW", L"PanelH" };
+    for (int i = 0; i < 4; ++i) {
+        DWORD sz = sizeof(values[i]);
+        if (RegGetValueW(HKEY_CURRENT_USER, kPanelRectKey, names[i], RRF_RT_REG_DWORD, nullptr, &values[i], &sz) !=
+            ERROR_SUCCESS)
+            return false;
+    }
+    if (values[2] < 560 || values[3] < 420) return false;
+    x = static_cast<int>(values[0]);
+    y = static_cast<int>(values[1]);
+    w = static_cast<int>(values[2]);
+    h = static_cast<int>(values[3]);
+    return true;
 }
 
 }  // namespace
@@ -751,7 +1094,8 @@ void ShowSettingsPanel(const SettingsData& d, const SettingsCallbacks& cb) {
     Context ctx;
     ctx.cb = &cb;
     ctx.style = d.textStyle;
-    ctx.light = AppsLightTheme();
+    ctx.light = EffectiveLight(d.theme);
+    ctx.themeMode = d.theme.mode;
     ctx.html = LoadHtmlResource();
     if (ctx.html.empty()) {
         if (comInit) CoUninitialize();
@@ -771,19 +1115,35 @@ void ShowSettingsPanel(const SettingsData& d, const SettingsCallbacks& cb) {
     const bool registered = RegisterClassExW(&wc) != 0;
 
     const UINT dpi = GetDpiForSystem();
-    const int w = MulDiv(kDesignW, dpi ? (int)dpi : 96, 96);
-    const int h = MulDiv(kDesignH, dpi ? (int)dpi : 96, 96);
+    const int scale = dpi ? static_cast<int>(dpi) : 96;
+    int w = MulDiv(kDesignW, scale, 96);
+    int h = MulDiv(kDesignH, scale, 96);
     POINT cursor{};
     GetCursorPos(&cursor);
     HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) };
     int x = 0, y = 0;
+    bool restored = false;
+    int savedX = 0, savedY = 0, savedW = 0, savedH = 0;
+    if (LoadPanelRect(savedX, savedY, savedW, savedH)) {
+        x = MulDiv(savedX, scale, 96);
+        y = MulDiv(savedY, scale, 96);
+        w = MulDiv(savedW, scale, 96);
+        h = MulDiv(savedH, scale, 96);
+        RECT saved{ x, y, x + w, y + h };
+        mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        restored = true;
+    }
     if (GetMonitorInfoW(mon, &mi)) {
-        x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
-        y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+        if (!restored) {
+            x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
+            y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
+        }
+        x = std::clamp(x, static_cast<int>(mi.rcWork.left) - w + 80, static_cast<int>(mi.rcWork.right) - 80);
+        y = std::clamp(y, static_cast<int>(mi.rcWork.top) - h + 40, static_cast<int>(mi.rcWork.bottom) - 40);
     }
 
-    HWND hwnd = CreateWindowExW(0, kClassName, T(L"Settings"), WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN, x, y, w, h,
+    HWND hwnd = CreateWindowExW(0, kClassName, T(L"Settings"), WS_POPUP | WS_CLIPCHILDREN, x, y, w, h,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), &ctx);
     if (!hwnd) {
         if (registered) UnregisterClassW(kClassName, GetModuleHandleW(nullptr));
@@ -812,4 +1172,25 @@ void ShowSettingsPanel(const SettingsData& d, const SettingsCallbacks& cb) {
     CloseWebView(&ctx);  // no-op when the window closed normally; covers a loop that ended early
     if (registered) UnregisterClassW(kClassName, GetModuleHandleW(nullptr));
     if (comInit) CoUninitialize();
+}
+
+void PushSettingsPanelDevices(const std::vector<DeviceView>& devices) {
+    if (!g_openPanel || !IsWindow(g_openPanel)) return;
+    Context* ctx = Ctx(g_openPanel);
+    if (!ctx || !ctx->webview) return;
+    const std::wstring message = L"{\"type\":\"devices\",\"devices\":" + DeviceListJson(devices) + L"}";
+    ctx->webview->PostWebMessageAsString(message.c_str());
+}
+
+void CloseSettingsPanel() {
+    if (g_openPanel && IsWindow(g_openPanel)) PostMessageW(g_openPanel, WM_CLOSE, 0, 0);
+}
+
+void PushSettingsPanelHistory(const std::wstring& key, int days, const std::wstring& points) {
+    if (!g_openPanel || !IsWindow(g_openPanel)) return;
+    Context* ctx = Ctx(g_openPanel);
+    if (!ctx || !ctx->webview) return;
+    const std::wstring message = L"{\"type\":\"history\",\"key\":\"" + JsonEscape(key) +
+                                 L"\",\"days\":" + std::to_wstring(days) + L",\"points\":" + points + L"}";
+    ctx->webview->PostWebMessageAsString(message.c_str());
 }

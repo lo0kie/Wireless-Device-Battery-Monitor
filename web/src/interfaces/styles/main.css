@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+/* Native default tokens: the host overwrites these on <html> as soon as the app boots. */
+:root {
+  --hub-accent: #0b57d0;
+  --hub-accent-hover: #0a4fba;
+  --hub-accent-soft: #e7effb;
+  --hub-accent-fg: #ffffff;
+  --hub-surface: #f8f8fa;
+  --hub-surface-2: #f0f0f3;
+  --hub-surface-3: #e7e7eb;
+  --hub-fg: #1b1b1f;
+  --hub-muted: #65636d;
+  --hub-border: #dcdce1;
+  --hub-hover: rgba(27, 27, 31, 0.06);
+  --hub-press: rgba(27, 27, 31, 0.11);
+  --hub-shadow: 0 8px 28px rgba(30, 24, 45, 0.12);
+  --hub-space: 1;
+  --hub-font-size: 14px;
+  --hub-zoom: 1;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@theme inline {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --color-surface: var(--hub-surface);
+  --color-surface2: var(--hub-surface-2);
+  --color-surface3: var(--hub-surface-3);
+  --color-fg: var(--hub-fg);
+  --color-muted: var(--hub-muted);
+  --color-line: var(--hub-border);
+  --color-accent: var(--hub-accent);
+  --color-accent-hover: var(--hub-accent-hover);
+  --color-accent-soft: var(--hub-accent-soft);
+  --color-accent-fg: var(--hub-accent-fg);
+}
+
+html {
+  /* Scale through rem, never CSS `zoom`: zoom breaks Floating UI/Reka popper coordinates and
+     pushes anchored dropdowns away from their trigger. */
+  font-size: calc(var(--hub-font-size) * var(--hub-zoom));
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--hub-surface);
+  color: var(--hub-fg);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  /* No `color: inherit` here: unlayered CSS outranks Tailwind's layered text-accent-fg utility
+     and would turn white label text back into the body colour. */
+}
+
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--hub-border) transparent;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  border: 3px solid var(--hub-surface);
+  border-radius: 999px;
+  background: var(--hub-border);
+}
+
+/* Overlay scrollbars float above the content and never consume layout width. */
+.overlay-scroll-body,
+.hide-scrollbar {
+  scrollbar-width: none;
+}
+
+.overlay-scroll-body::-webkit-scrollbar,
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.drag-region {
+  -webkit-app-region: no-drag;
+}
+
+:focus-visible {
+  outline: 2px solid var(--hub-accent);
+  outline-offset: 2px;
+}

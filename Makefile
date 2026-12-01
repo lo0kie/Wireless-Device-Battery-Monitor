@@ -1,11 +1,11 @@
 # Builds BatteryHub.exe with MinGW-w64 (MSYS2 MINGW64/UCRT64 shell, or any mingw g++ on PATH).
 CXX      ?= g++
 WINDRES  ?= windres
-VERSION  ?= 0.0.0
+VERSION  ?= 1.4.1
 CHANNEL  ?= dev
 .DEFAULT_GOAL := BatteryHub.exe
 LDFLAGS  ?= -municode -mwindows -static -s -Wl,--gc-sections -Lbuild
-CXXFLAGS ?= -std=c++17 -Os -Wall -Wno-missing-field-initializers -ffunction-sections -fdata-sections \
+CXXFLAGS ?= -std=c++17 -Os -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -ffunction-sections -fdata-sections \
             -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -MMD -MP
 LIBS     := -ld2d1 -ldwrite -lhid -lsetupapi -lcfgmgr32 -lole32 -loleaut32 -lcomctl32 -lgdi32 -lruntimeobject -lws2_32 -lwinhttp -lbcrypt -lversion -lbluetoothapis -lwinmm -lcomdlg32 -luxtheme -luuid -lshell32 -luser32 -mthreads
 
@@ -16,6 +16,16 @@ DEP := $(OBJ:.o=.d)
 # The settings window renders an HTML page through WebView2; the SDK headers are vendored under
 # third_party/webview2 (the loader DLL itself is embedded as a resource, see res/app.rc).
 # third_party is not in the repository, so a fresh clone has to fetch it once.
+# The settings window is a Vite app. Its build folds JS/CSS into res/settings.html, which the RC
+# file embeds as before, so the native side remains a single exe with no runtime web assets.
+WEB_SRC := $(shell find web/src web/scripts -type f) web/index.html web/vite.config.ts \
+           web/package.json web/package-lock.json web/tsconfig.json web/eslint.config.js web/prettier.config.js
+web/node_modules/.package-lock.json: web/package.json web/package-lock.json
+	npm --prefix web ci --no-audit --no-fund
+
+res/settings.html: $(WEB_SRC) web/node_modules/.package-lock.json
+	npm --prefix web run build
+
 WV2_INCLUDE := third_party/webview2/include
 WV2_LOADER  := third_party/webview2/x64/WebView2Loader.dll
 WV2_CFLAGS  := -I$(WV2_INCLUDE)
@@ -74,6 +84,22 @@ build/app_res.o: res/app.rc res/app.manifest res/app.ico res/app_light.ico res/M
 
 clean:
 	rm -rf build BatteryHub.exe
+
+.PHONY: web-check cpp-check cpp-format format
+web-check:
+	npm --prefix web run check
+
+cpp-check:
+	@command -v clang-tidy >/dev/null || { echo "clang-tidy is not installed"; exit 1; }
+	clang-tidy $(SRC) --quiet -- -std=c++17 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+	    -Ithird_party/webview2/include -Isrc
+
+cpp-format:
+	@command -v clang-format >/dev/null || { echo "clang-format is not installed"; exit 1; }
+	clang-format -i $(SRC) $(wildcard src/*.h)
+
+format: cpp-format
+	npm --prefix web run format
 
 test: test-update-core test-update-win test-update-signature
 	@mkdir -p build

@@ -132,6 +132,36 @@ std::vector<Sample> Visible(int64_t now) {
     return points;
 }
 
+std::wstring JsonForImpl(const std::wstring& key, int days) {
+    days = std::clamp(days, 1, 30);
+    const int64_t now = UtcNow();
+    const int64_t since = now - static_cast<int64_t>(days) * kSecondsPerDay;
+    std::vector<Sample> points = g_demo ? DemoSamples(now) : g_store.For(key, since, now);
+    if (g_demo) {
+        points.erase(std::remove_if(points.begin(), points.end(), [since](const Sample& s) {
+            return s.timestamp < since;
+        }), points.end());
+    }
+    // The web chart only needs a few hundred points; keep the ends and sample evenly in between.
+    constexpr size_t kMaxPoints = 600;
+    if (points.size() > kMaxPoints) {
+        std::vector<Sample> sampled;
+        sampled.reserve(kMaxPoints);
+        for (size_t i = 0; i < kMaxPoints; ++i) {
+            const size_t at = (i * (points.size() - 1)) / (kMaxPoints - 1);
+            sampled.push_back(points[at]);
+        }
+        points = std::move(sampled);
+    }
+    std::wstring out = L"[";
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (i) out += L",";
+        out += L"[" + std::to_wstring(points[i].timestamp) + L"," + std::to_wstring(points[i].percent) +
+               L"," + (points[i].charging ? L"true" : L"false") + L"]";
+    }
+    return out + L"]";
+}
+
 // Battery history viewer: DPI-aware, dark, compact metrics and conservative discharge ETA.
 // Follows the Windows app theme (AppsUseLightTheme), like the rest of the app.
 struct Palette {
@@ -550,6 +580,10 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 } // namespace
+
+std::wstring JsonFor(const std::wstring& key, int days) {
+    return JsonForImpl(key, days);
+}
 
 void Initialize(bool demo) {
     g_demo = demo;
